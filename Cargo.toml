@@ -39,6 +39,7 @@ axum = "0.8"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
 dashmap = "6"
+flate2 = "1"
 futures-util = "0.3"
 mime_guess = "2"
 mimalloc = "0.1"

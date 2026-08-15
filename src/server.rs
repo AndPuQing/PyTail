@@ -6,18 +6,17 @@ use crate::cache::{
 use crate::config::AppConfig;
 use crate::range::parse_byte_range;
 use crate::simple::{
-    RootStats, json_media_type, normalize_project_name, parse_project_json_links,
-    parse_project_links, render_project_html_with_file_base, render_project_json_with_file_base,
-    render_repository_root_html, render_root_html, render_root_json, render_root_json_with_base,
-    wants_json,
+    RootStats, json_media_type, normalize_project_name_cow, parse_project_json_links, parse_project_links, render_project_html_with_file_base,
+    render_project_json_with_file_base, render_repository_root_html, render_root_html,
+    render_root_json, render_root_json_with_base, wants_json,
 };
 use crate::upstream::{ProjectFetch, ProjectPageFormat, UpstreamClient, UpstreamRangeFetch};
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::header::{
-    ACCEPT, ACCEPT_RANGES, CACHE_CONTROL, CONTENT_RANGE, CONTENT_TYPE, ETAG, IF_NONE_MATCH,
-    LOCATION, RANGE, VARY, WARNING,
+    ACCEPT, ACCEPT_ENCODING, ACCEPT_RANGES, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_RANGE,
+    CONTENT_TYPE, ETAG, IF_NONE_MATCH, LOCATION, RANGE, VARY, WARNING,
 };
 use axum::http::{HeaderMap, HeaderValue, Response, StatusCode};
 use axum::response::IntoResponse;
@@ -25,6 +24,7 @@ use axum::routing::get;
 use axum::serve::ListenerExt;
 use bytes::{Bytes, BytesMut};
 use dashmap::DashMap;
+use flate2::write::GzEncoder;
 use futures_util::{Stream, StreamExt, TryStreamExt};
 use mime_guess::from_path;
 use moka::sync::{Cache as ConcurrentCache, CacheBuilder};
@@ -32,6 +32,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io;
 use std::io::SeekFrom;
+use std::io::Write;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -78,6 +79,7 @@ const HOT_BLOB_CACHE_MAX_ENTRIES: usize = 8 * 1024;
 const ROOT_STATS_HISTORY_MAX_AGE_SECS: u64 = 24 * 60 * 60;
 const PROJECT_REFRESH_RETRY_DELAY_SECS: u64 = 30;
 const FILE_STREAM_BUFFER_SIZE: usize = 256 * 1024;
+const SIMPLE_COMPRESS_MIN_BYTES: usize = 64 * 1024;
 const PYPI_FILE_BASE_PATH: &str = "/root/pypi/+f";
 const PYTORCH_WHEELS_FILE_BASE_PATH: &str = "/pytorch-wheels/+f";
 
@@ -94,10 +96,12 @@ impl HotProject {
             .iter()
             .map(estimated_cached_link_bytes)
             .sum::<usize>()
-            + self.rendered.html_body.len()
-            + self.rendered.json_body.len()
-            + self.rendered.html_etag.len()
-            + self.rendered.json_etag.len()
+            + self.rendered.html.body.len()
+            + self.rendered.json.body.len()
+            + self.rendered.html.gzip.as_ref().map_or(0, Bytes::len)
+            + self.rendered.json.gzip.as_ref().map_or(0, Bytes::len)
+            + self.rendered.html.etag.len()
+            + self.rendered.json.etag.len()
             + self.cache.project.len()
             + self.cache.upstream_project_url.len()
             + self.cache.upstream_etag.as_ref().map_or(0, String::len)
@@ -106,10 +110,33 @@ impl HotProject {
 
 #[derive(Clone)]
 struct RenderedProject {
-    html_body: Bytes,
-    html_etag: String,
-    json_body: Bytes,
-    json_etag: String,
+    html: RenderedBody,
+    json: RenderedBody,
+}
+
+#[derive(Clone)]
+struct RenderedBody {
+    body: Bytes,
+    gzip: Option<Bytes>,
+    etag: HeaderValue,
+    content_length: HeaderValue,
+    gzip_content_length: Option<HeaderValue>,
+}
+
+impl RenderedBody {
+    fn new(body: Bytes) -> RenderedBody {
+        let etag = response_etag(&body);
+        let gzip = gzip_body(&body);
+        let content_length = header(&body.len().to_string());
+        let gzip_content_length = gzip.as_ref().map(|gz| header(&gz.len().to_string()));
+        RenderedBody {
+            etag: header(&etag),
+            body,
+            gzip,
+            content_length,
+            gzip_content_length,
+        }
+    }
 }
 
 struct ActiveBlob {
@@ -554,7 +581,7 @@ async fn simple_root(
     if let Some(project) = query.get("q").map(|value| value.trim())
         && !project.is_empty()
     {
-        let normalized = normalize_project_name(project);
+        let normalized = normalize_project_name_cow(project);
         let mut response = Response::new(Body::empty());
         *response.status_mut() = StatusCode::SEE_OTHER;
         response
@@ -613,7 +640,7 @@ async fn simple_project(
     Path(project): Path<String>,
     headers: HeaderMap,
 ) -> Response<Body> {
-    let normalized = normalize_project_name(&project);
+    let normalized = normalize_project_name_cow(&project);
     trace!(project = %normalized, "serving project page");
     match materialized_not_modified_response(
         &state,
@@ -631,7 +658,7 @@ async fn simple_project(
     }
     match ensure_project(&state, &normalized).await {
         Ok(ProjectState::Ready(hot_project, stale)) => {
-            project_response(&headers, normalized, hot_project, stale)
+            project_response(&headers, &normalized, hot_project, stale)
         }
         Ok(ProjectState::Missing) => {
             trace!(project = %normalized, "project not found upstream");
@@ -671,11 +698,11 @@ async fn pytorch_wheels_project_or_channel_root(
     Query(query): Query<HashMap<String, String>>,
     headers: HeaderMap,
 ) -> Response<Body> {
-    let normalized = normalize_project_name(&project);
+    let normalized = normalize_project_name_cow(&project);
     if looks_like_pytorch_channel(&normalized) {
         return pytorch_wheels_channel_root(&state, &normalized, &query, &headers).await;
     }
-    pytorch_wheels_project(State(state), Path(normalized), headers).await
+    pytorch_wheels_project(&state, &normalized, headers).await
 }
 
 async fn pytorch_wheels_channel_root(
@@ -719,7 +746,7 @@ fn project_index_search_redirect(
     if project.is_empty() {
         return None;
     }
-    let normalized = normalize_project_name(project);
+    let normalized = normalize_project_name_cow(project);
     let mut response = Response::new(Body::empty());
     *response.status_mut() = StatusCode::SEE_OTHER;
     response.headers_mut().insert(
@@ -772,15 +799,15 @@ fn channel_version_suffix(suffix: &str) -> bool {
 }
 
 async fn pytorch_wheels_project(
-    State(state): State<Arc<AppState>>,
-    Path(project): Path<String>,
+    state: &Arc<AppState>,
+    project: &str,
     headers: HeaderMap,
 ) -> Response<Body> {
-    let normalized = normalize_project_name(&project);
+    let normalized = normalize_project_name_cow(project);
     let cache_project = pytorch_wheels_cache_project(None, &normalized);
     trace!(project = %normalized, "serving pytorch wheels project page");
     match materialized_not_modified_response(
-        &state,
+        state,
         &state.pytorch_wheels_upstream,
         &cache_project,
         &normalized,
@@ -794,7 +821,7 @@ async fn pytorch_wheels_project(
         Err(status) => return text_response(status, "cache unavailable\n"),
     }
     match ensure_project_with(
-        &state,
+        state,
         &state.pytorch_wheels_upstream,
         &cache_project,
         &normalized,
@@ -803,7 +830,7 @@ async fn pytorch_wheels_project(
     .await
     {
         Ok(ProjectState::Ready(hot_project, stale)) => {
-            project_response(&headers, normalized, hot_project, stale)
+            project_response(&headers, &normalized, hot_project, stale)
         }
         Ok(ProjectState::Missing) => {
             trace!(project = %normalized, "pytorch wheels project not found upstream");
@@ -821,11 +848,13 @@ async fn pytorch_wheels_channel_project(
     Path((channel, project)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Response<Body> {
-    let channel = normalize_project_name(&channel);
-    let normalized = normalize_project_name(&project);
-    let cache_project = pytorch_wheels_cache_project(Some(&channel), &normalized);
-    let file_base_path = pytorch_wheels_channel_file_base_path(&channel);
-    let upstream = match pytorch_channel_upstream(&state, &channel) {
+    let channel = normalize_project_name_cow(&channel);
+    let normalized = normalize_project_name_cow(&project);
+    let channel = &*channel;
+    let normalized = &*normalized;
+    let cache_project = pytorch_wheels_cache_project(Some(channel), normalized);
+    let file_base_path = pytorch_wheels_channel_file_base_path(channel);
+    let upstream = match pytorch_channel_upstream(&state, channel) {
         Ok(upstream) => upstream,
         Err(_) => {
             return text_response(StatusCode::INTERNAL_SERVER_ERROR, "upstream unavailable\n");
@@ -871,23 +900,15 @@ async fn pytorch_wheels_channel_project(
 
 fn project_response(
     headers: &HeaderMap,
-    project: String,
+    project: &str,
     hot_project: Arc<HotProject>,
     stale: bool,
 ) -> Response<Body> {
     let format_json = wants_json(header_value(headers, ACCEPT));
-    let (content_type, body, etag) = if format_json {
-        (
-            json_media_type(),
-            hot_project.rendered.json_body.clone(),
-            hot_project.rendered.json_etag.clone(),
-        )
+    let (content_type, rendered) = if format_json {
+        (json_media_type(), &hot_project.rendered.json)
     } else {
-        (
-            "text/html; charset=utf-8",
-            hot_project.rendered.html_body.clone(),
-            hot_project.rendered.html_etag.clone(),
-        )
+        ("text/html; charset=utf-8", &hot_project.rendered.html)
     };
     trace!(
         project,
@@ -895,7 +916,7 @@ fn project_response(
         format = if format_json { "json" } else { "html" },
         "project page ready"
     );
-    let mut response = render_cached_simple_response(headers, content_type, body, etag, stale);
+    let mut response = render_cached_simple_response(headers, content_type, rendered, stale);
     apply_project_cache_control(&mut response, hot_project.cache.expires_at, stale);
     response
 }
@@ -1408,10 +1429,8 @@ fn build_hot_project(project: &str, file_base_path: &str, cache: ProjectCache) -
     Arc::new(HotProject {
         cache,
         rendered: RenderedProject {
-            html_etag: response_etag(html_body.as_bytes()),
-            json_etag: response_etag(json_body.as_bytes()),
-            html_body: Bytes::from(html_body),
-            json_body: Bytes::from(json_body),
+            html: RenderedBody::new(Bytes::from(html_body)),
+            json: RenderedBody::new(Bytes::from(json_body)),
         },
     })
 }
@@ -1428,10 +1447,8 @@ fn hot_project_from_responses(responses: CachedProjectResponses) -> Arc<HotProje
             links: Vec::new(),
         },
         rendered: RenderedProject {
-            html_body: responses.html_body,
-            html_etag: responses.html_etag,
-            json_body: responses.json_body,
-            json_etag: responses.json_etag,
+            html: RenderedBody::new(responses.html_body),
+            json: RenderedBody::new(responses.json_body),
         },
     })
 }
@@ -1446,10 +1463,22 @@ async fn materialize_project(
     let hot_project = build_hot_project(display_project, file_base_path, cache);
     let record = ProjectResponseRecord {
         project: cache_project.to_string(),
-        html_body: hot_project.rendered.html_body.clone(),
-        html_etag: hot_project.rendered.html_etag.clone(),
-        json_body: hot_project.rendered.json_body.clone(),
-        json_etag: hot_project.rendered.json_etag.clone(),
+        html_body: hot_project.rendered.html.body.clone(),
+        html_etag: hot_project
+            .rendered
+            .html
+            .etag
+            .to_str()
+            .map(str::to_owned)
+            .unwrap_or_default(),
+        json_body: hot_project.rendered.json.body.clone(),
+        json_etag: hot_project
+            .rendered
+            .json
+            .etag
+            .to_str()
+            .map(str::to_owned)
+            .unwrap_or_default(),
     };
     if let Err(err) = state.cache.store_project_responses(&record).await {
         warn!(project = cache_project, error = %err, "failed to persist rendered project responses");
@@ -2527,23 +2556,23 @@ fn render_simple_response(
     body: String,
     stale: bool,
 ) -> Response<Body> {
-    let etag = response_etag(body.as_bytes());
-    render_cached_simple_response(headers, content_type, Bytes::from(body), etag, stale)
+    let rendered = RenderedBody::new(Bytes::from(body));
+    render_cached_simple_response(headers, content_type, &rendered, stale)
 }
 
 fn render_cached_simple_response(
     headers: &HeaderMap,
     content_type: &str,
-    body: Bytes,
-    etag: String,
+    rendered: &RenderedBody,
     stale: bool,
 ) -> Response<Body> {
+    let etag = rendered.etag.to_str().unwrap_or_default();
     if let Some(if_none_match) = header_value(headers, IF_NONE_MATCH)
-        && if_none_match_matches(if_none_match, &etag)
+        && if_none_match_matches(if_none_match, etag)
     {
         let mut response = Response::new(Body::empty());
         *response.status_mut() = StatusCode::NOT_MODIFIED;
-        response.headers_mut().insert(ETAG, header(&etag));
+        response.headers_mut().insert(ETAG, rendered.etag.clone());
         apply_simple_vary(&mut response);
         if stale {
             response
@@ -2552,7 +2581,20 @@ fn render_cached_simple_response(
         }
         return response;
     }
-    let content_length = body.len();
+    let gzip_ok = accepts_gzip(header_value(headers, ACCEPT_ENCODING));
+    let (body, content_length, content_encoding) =
+        if gzip_ok
+            && let Some(gzip) = &rendered.gzip
+            && let Some(gzip_content_length) = &rendered.gzip_content_length
+        {
+            (
+                gzip.clone(),
+                gzip_content_length.clone(),
+                Some(HeaderValue::from_static("gzip")),
+            )
+        } else {
+            (rendered.body.clone(), rendered.content_length.clone(), None)
+        };
     let mut response = Response::new(Body::from(body));
     *response.status_mut() = StatusCode::OK;
     response
@@ -2560,9 +2602,12 @@ fn render_cached_simple_response(
         .insert(CONTENT_TYPE, header(content_type));
     response.headers_mut().insert(
         axum::http::header::CONTENT_LENGTH,
-        header(&content_length.to_string()),
+        content_length,
     );
-    response.headers_mut().insert(ETAG, header(&etag));
+    if let Some(content_encoding) = content_encoding {
+        response.headers_mut().insert(CONTENT_ENCODING, content_encoding);
+    }
+    response.headers_mut().insert(ETAG, rendered.etag.clone());
     apply_simple_vary(&mut response);
     if stale {
         response
@@ -2570,6 +2615,46 @@ fn render_cached_simple_response(
             .insert(WARNING, HeaderValue::from_static("110 - response is stale"));
     }
     response
+}
+
+fn gzip_body(body: &Bytes) -> Option<Bytes> {
+    if body.len() < SIMPLE_COMPRESS_MIN_BYTES {
+        return None;
+    }
+    // Precompression happens once per rendered page, so a stronger level than
+    // the per-request Fastest (level 1) used previously is free at request time
+    // and shrinks the bytes moved per response.
+    let mut encoder =
+        GzEncoder::new(Vec::with_capacity(body.len() / 2), flate2::Compression::new(6));
+    if encoder.write_all(body).is_err() {
+        return None;
+    }
+    let compressed = encoder.finish().ok()?;
+    (compressed.len() < body.len()).then(|| Bytes::from(compressed))
+}
+
+fn accepts_gzip(accept_encoding: Option<&str>) -> bool {
+    let Some(value) = accept_encoding else {
+        return false;
+    };
+    value.split(',').any(|part| {
+        let mut tokens = part.trim().split(';');
+        let name = tokens.next().unwrap_or_default().trim();
+        let mut allowed = true;
+        for parameter in tokens {
+            let parameter = parameter.trim();
+            if let Some(q) = parameter
+                .strip_prefix("q=")
+                .or_else(|| parameter.strip_prefix("Q="))
+                .and_then(|q| q.trim().parse::<f32>().ok())
+            {
+                if q <= 0.0 {
+                    allowed = false;
+                }
+            }
+        }
+        name.eq_ignore_ascii_case("gzip") && allowed
+    })
 }
 
 fn apply_simple_vary(response: &mut Response<Body>) {
@@ -2869,12 +2954,12 @@ mod tests {
         );
 
         assert!(
-            std::str::from_utf8(&hot_project.rendered.html_body)
+            std::str::from_utf8(&hot_project.rendered.html.body)
                 .unwrap()
                 .contains("/pytorch-wheels/cu126/+f/000/0000000000000/demo-0.whl#sha256=")
         );
         assert!(
-            std::str::from_utf8(&hot_project.rendered.json_body)
+            std::str::from_utf8(&hot_project.rendered.json.body)
                 .unwrap()
                 .contains("\"url\":\"/pytorch-wheels/cu126/+f/000/0000000000000/demo-0.whl\"")
         );

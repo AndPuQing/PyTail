@@ -1,7 +1,7 @@
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{Path, State};
-use axum::http::header::{ACCEPT, CONTENT_TYPE, ETAG, IF_NONE_MATCH};
+use axum::http::header::{ACCEPT, ACCEPT_ENCODING, CONTENT_TYPE, ETAG, IF_NONE_MATCH};
 use axum::http::{HeaderValue, Response, StatusCode};
 use axum::routing::get;
 use clap::{Parser, ValueEnum};
@@ -177,6 +177,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let request_kind =
                     select_request_kind(request_id, mode, &prime_results[project_index]);
                 let mut request = client.get(&urls[project_index]);
+                request = request.header(ACCEPT_ENCODING, "gzip");
                 match request_kind {
                     RequestKind::Html => {}
                     RequestKind::Json | RequestKind::NotModified => {

@@ -1312,6 +1312,7 @@ dependencies = [
  "bytes",
  "clap",
  "dashmap",
+ "flate2",
  "futures-util",
  "mimalloc",
  "mime_guess",

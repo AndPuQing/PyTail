@@ -2,6 +2,7 @@ use crate::cache::{CachedLink, ProjectSummary, RootHistorySample};
 use scraper::{Html, Selector};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use url::Url;
 
@@ -59,6 +60,29 @@ pub fn normalize_project_name(name: &str) -> String {
         }
     }
     normalized.trim_matches('-').to_string()
+}
+
+/// Normalize without allocating when the name is already in canonical form
+/// (lowercase letters, digits, and single dashes, no leading/trailing dash).
+pub fn normalize_project_name_cow(name: &str) -> Cow<'_, str> {
+    let mut last_dash = true;
+    for ch in name.chars() {
+        match ch {
+            'a'..='z' | '0'..='9' => last_dash = false,
+            '-' => {
+                if last_dash {
+                    return Cow::Owned(normalize_project_name(name));
+                }
+                last_dash = true;
+            }
+            _ => return Cow::Owned(normalize_project_name(name)),
+        }
+    }
+    if last_dash {
+        Cow::Owned(normalize_project_name(name))
+    } else {
+        Cow::Borrowed(name)
+    }
 }
 
 pub fn wants_json(accept: Option<&str>) -> bool {
