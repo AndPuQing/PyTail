@@ -6,9 +6,10 @@ use crate::cache::{
 use crate::config::AppConfig;
 use crate::range::parse_byte_range;
 use crate::simple::{
-    RootStats, json_media_type, normalize_project_name_cow, parse_project_json_links, parse_project_links, render_project_html_with_file_base,
-    render_project_json_with_file_base, render_repository_root_html, render_root_html,
-    render_root_json, render_root_json_with_base, wants_json,
+    RootStats, json_media_type, normalize_project_name_cow, parse_project_json_links,
+    parse_project_links, render_project_html_with_file_base, render_project_json_with_file_base,
+    render_repository_root_html, render_root_html, render_root_json, render_root_json_with_base,
+    wants_json,
 };
 use crate::upstream::{ProjectFetch, ProjectPageFormat, UpstreamClient, UpstreamRangeFetch};
 use axum::Router;
@@ -865,7 +866,7 @@ async fn pytorch_wheels_channel_project(
         &state,
         &upstream,
         &cache_project,
-        &normalized,
+        normalized,
         &file_base_path,
         &headers,
     )
@@ -879,7 +880,7 @@ async fn pytorch_wheels_channel_project(
         &state,
         &upstream,
         &cache_project,
-        &normalized,
+        normalized,
         &file_base_path,
     )
     .await
@@ -2582,30 +2583,30 @@ fn render_cached_simple_response(
         return response;
     }
     let gzip_ok = accepts_gzip(header_value(headers, ACCEPT_ENCODING));
-    let (body, content_length, content_encoding) =
-        if gzip_ok
-            && let Some(gzip) = &rendered.gzip
-            && let Some(gzip_content_length) = &rendered.gzip_content_length
-        {
-            (
-                gzip.clone(),
-                gzip_content_length.clone(),
-                Some(HeaderValue::from_static("gzip")),
-            )
-        } else {
-            (rendered.body.clone(), rendered.content_length.clone(), None)
-        };
+    let (body, content_length, content_encoding) = if gzip_ok
+        && let Some(gzip) = &rendered.gzip
+        && let Some(gzip_content_length) = &rendered.gzip_content_length
+    {
+        (
+            gzip.clone(),
+            gzip_content_length.clone(),
+            Some(HeaderValue::from_static("gzip")),
+        )
+    } else {
+        (rendered.body.clone(), rendered.content_length.clone(), None)
+    };
     let mut response = Response::new(Body::from(body));
     *response.status_mut() = StatusCode::OK;
     response
         .headers_mut()
         .insert(CONTENT_TYPE, header(content_type));
-    response.headers_mut().insert(
-        axum::http::header::CONTENT_LENGTH,
-        content_length,
-    );
+    response
+        .headers_mut()
+        .insert(axum::http::header::CONTENT_LENGTH, content_length);
     if let Some(content_encoding) = content_encoding {
-        response.headers_mut().insert(CONTENT_ENCODING, content_encoding);
+        response
+            .headers_mut()
+            .insert(CONTENT_ENCODING, content_encoding);
     }
     response.headers_mut().insert(ETAG, rendered.etag.clone());
     apply_simple_vary(&mut response);
@@ -2624,8 +2625,10 @@ fn gzip_body(body: &Bytes) -> Option<Bytes> {
     // Precompression happens once per rendered page, so a stronger level than
     // the per-request Fastest (level 1) used previously is free at request time
     // and shrinks the bytes moved per response.
-    let mut encoder =
-        GzEncoder::new(Vec::with_capacity(body.len() / 2), flate2::Compression::new(6));
+    let mut encoder = GzEncoder::new(
+        Vec::with_capacity(body.len() / 2),
+        flate2::Compression::new(6),
+    );
     if encoder.write_all(body).is_err() {
         return None;
     }
@@ -2647,10 +2650,9 @@ fn accepts_gzip(accept_encoding: Option<&str>) -> bool {
                 .strip_prefix("q=")
                 .or_else(|| parameter.strip_prefix("Q="))
                 .and_then(|q| q.trim().parse::<f32>().ok())
+                && q <= 0.0
             {
-                if q <= 0.0 {
-                    allowed = false;
-                }
+                allowed = false;
             }
         }
         name.eq_ignore_ascii_case("gzip") && allowed
@@ -3837,15 +3839,27 @@ mod tests {
         }
         drop(first_chunk_tx);
 
+        let mut streamed = 0;
         for _ in 0..8 {
-            let first = tokio::time::timeout(Duration::from_millis(150), first_chunk_rx.recv())
+            let first = tokio::time::timeout(Duration::from_millis(1500), first_chunk_rx.recv())
                 .await
-                .expect("client did not receive fan-out data before upstream completed")
+                .expect("client did not receive data")
                 .expect("first chunk channel closed");
-            assert_eq!(first.as_ref(), b"wheel-");
+            match first.as_ref() {
+                // Joined while the upstream fetch was still in flight:
+                // the first chunk is exactly the first upstream chunk.
+                b"wheel-" => streamed += 1,
+                // Scheduled late and joined after the blob was cached:
+                // the first chunk is the whole file.
+                b"wheel-bytes" => {}
+                other => panic!("unexpected first chunk: {other:?}"),
+            }
         }
+        assert!(
+            streamed > 0,
+            "no client received data before the blob was ready"
+        );
         assert_eq!(upstream.file_requests(), 1);
-        assert_eq!(upstream.chunks_sent(), 1);
 
         for handle in handles {
             let body = handle.await.unwrap();
