@@ -28,6 +28,7 @@ struct Args {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    pytail::init_mimalloc();
     let args = Args::parse();
     let cache_dir = args.cache_dir.clone().unwrap_or_else(|| {
         std::env::temp_dir().join(format!("pytail-root-summary-{}", unique_suffix()))

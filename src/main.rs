@@ -4,6 +4,7 @@ use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
 async fn main() {
+    pytail::init_mimalloc();
     let config = AppConfig::parse();
     init_logging(config.verbose);
 

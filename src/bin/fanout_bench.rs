@@ -91,6 +91,7 @@ enum ClientStart {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    pytail::init_mimalloc();
     let args = Args::parse();
     match args.mode {
         Mode::Fast => {
