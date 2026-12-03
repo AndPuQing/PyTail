@@ -1,0 +1,15 @@
+target/
+.cache/
+.git/
+.github/
+web/node_modules/
+tests/
+*.md
+!README.md
+Dockerfile
+.dockerignore
+.pre-commit-config.yaml
+package.json
+bun.lock
+bun.lockb
+node_modules/

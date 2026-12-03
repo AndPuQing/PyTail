@@ -4,6 +4,7 @@
 [![Release](https://img.shields.io/github/actions/workflow/status/AndPuQing/PyTail/release.yml?label=Release)](https://github.com/AndPuQing/PyTail/actions/workflows/release.yml)
 [![PyPI](https://img.shields.io/pypi/v/pytail.svg)](https://pypi.org/project/pytail/)
 [![Python](https://img.shields.io/pypi/pyversions/pytail.svg)](https://pypi.org/project/pytail/)
+[![Docker](https://img.shields.io/github/actions/workflow/status/AndPuQing/PyTail/docker.yml?label=Docker)](https://github.com/AndPuQing/PyTail/pkgs/container/pytail)
 
 `pytail` is a small PyPI caching proxy. It exposes a Python Simple Repository
 API endpoint, fetches packages from upstream on demand, and keeps downloaded
@@ -51,6 +52,63 @@ cargo run -- \
   --bind 127.0.0.1:3141 \
   --cache-dir .cache/pytail
 ```
+
+With Docker:
+
+```sh
+docker run -d \
+  --name pytail \
+  -p 3141:3141 \
+  -v pytail-cache:/data \
+  --restart unless-stopped \
+  ghcr.io/AndPuQing/pytail:latest
+```
+
+The image listens on `0.0.0.0:3141` and keeps its cache in the `/data` volume.
+It runs as the unprivileged user `pytail` (uid/gid `10001`), so a bind mount
+needs to be writable by that uid:
+
+```sh
+mkdir -p /srv/pytail-cache
+sudo chown 10001:10001 /srv/pytail-cache
+docker run -d \
+  --name pytail \
+  -p 3141:3141 \
+  -v /srv/pytail-cache:/data \
+  ghcr.io/AndPuQing/pytail:latest
+```
+
+Any CLI flag can be appended to the image's default command:
+
+```sh
+docker run -d \
+  --name pytail \
+  -p 3141:3141 \
+  -v pytail-cache:/data \
+  ghcr.io/AndPuQing/pytail:latest \
+  --cache-max-size 20G --torch-flat-index
+```
+
+For a NAS or a compose file, the same setup:
+
+```yaml
+services:
+  pytail:
+    image: ghcr.io/AndPuQing/pytail:latest
+    ports:
+      - "3141:3141"
+    volumes:
+      - pytail-cache:/data
+    command: ["--cache-max-size", "20G"]
+    restart: unless-stopped
+
+volumes:
+  pytail-cache:
+```
+
+Tags published to GHCR: `1.2.3`, `1.2` and `latest` for release tags, `edge`
+for every push to `main`, and a `sha-<short>` tag for every commit. Images are
+multi-arch (`linux/amd64`, `linux/arm64`).
 
 Then use it as the package index:
 
@@ -132,6 +190,12 @@ Build the Rust binary:
 
 ```sh
 cargo build --release
+```
+
+Build the container image locally:
+
+```sh
+docker build -t pytail .
 ```
 
 Build a Python wheel with `maturin`:
