@@ -80,7 +80,10 @@ jobs:
             target: x86_64-unknown-linux-gnu
             manylinux: auto
           - platform: macos-universal2
-            os: macos-14
+            # `macos-14` was retired by GitHub; the hosted image now rejects it
+            # with "The configuration 'macos-14-arm64-us-default' is not
+            # supported". universal2 still builds both slices from one runner.
+            os: macos-15
             target: universal2-apple-darwin
           - platform: windows-x86_64
             os: windows-latest
