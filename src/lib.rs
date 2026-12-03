@@ -18,13 +18,25 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 /// `MI_OPTION_PURGE_DELAY` is the position of `mi_option_purge_delay` in the
 /// bundled mimalloc `mi_option_e` enum — re-verify it if libmimalloc-sys is
 /// bumped to a mimalloc release with a re-ordered option list.
+///
+/// No-op where mimalloc is not the global allocator (`msvc`), so the symbol is
+/// never referenced there.
+#[cfg(not(target_env = "msvc"))]
 pub fn init_mimalloc() {
+    // mimalloc v3 declares `void mi_option_set(mi_option_t option, long value)`:
+    // `mi_option_t` is `int`, and `long` is 32-bit on Windows and 32-bit Linux
+    // but 64-bit on 64-bit Linux/macOS. `c_int`/`c_long` match it per target.
     unsafe extern "C" {
-        fn mi_option_set(option: u32, value: i64);
+        fn mi_option_set(option: core::ffi::c_int, value: core::ffi::c_long);
     }
-    const MI_OPTION_PURGE_DELAY: u32 = 15;
+    const MI_OPTION_PURGE_DELAY: core::ffi::c_int = 15;
     unsafe { mi_option_set(MI_OPTION_PURGE_DELAY, 0) };
 }
+
+/// No-op: mimalloc is not the global allocator here (see the `global_allocator`
+/// above), so there is nothing to configure.
+#[cfg(target_env = "msvc")]
+pub fn init_mimalloc() {}
 
 pub mod cache;
 pub mod config;
