@@ -172,14 +172,14 @@ jobs:
           IMAGE_REF: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
         run: |
           set -euo pipefail
-          image="${IMAGE_REF,,}"
+          # `sources` are per-arch image manifests pushed by digest; `tags` are
+          # full references from metadata-action, used as `-t` verbatim.
           mapfile -t tags < <(jq -r '.tags[]' <<< "${DOCKER_METADATA_OUTPUT_JSON}")
-          sources=()
-          for digest in *; do
-            sources+=("${image}@sha256:${digest}")
-          done
+          mapfile -t sources < <(for digest in *; do echo "${IMAGE_REF,,}@sha256:${digest}"; done)
+          printf 'sources:\n'; printf '  %s\n' "${sources[@]}"
+          printf 'tags:\n'; printf '  %s\n' "${tags[@]}"
           # One manifest list per tag, all pointing at the per-arch digests.
           for tag in "${tags[@]}"; do
-            echo "tagging ${image}:${tag}"
-            docker buildx imagetools create -t "${image}:${tag}" "${sources[@]}"
+            echo "tagging ${tag}"
+            docker buildx imagetools create -t "${tag}" "${sources[@]}"
           done
