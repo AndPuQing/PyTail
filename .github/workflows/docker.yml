@@ -72,11 +72,13 @@ jobs:
           labels: |
             org.opencontainers.image.title=PyTail
             org.opencontainers.image.description=Incremental PyPI Simple API caching mirror
+          # No `type=sha` rule: a per-commit tag would leave orphans behind
+          # every time a tag is re-pointed, and immutable version tags already
+          # identify a build.
           tags: |
             type=raw,value=edge,enable={{is_default_branch}}
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
-            type=sha,format=short
 
       - name: Compute build outputs
         id: outputs
@@ -164,7 +166,6 @@ jobs:
             type=raw,value=edge,enable={{is_default_branch}}
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
-            type=sha,format=short
 
       - name: Create manifest list
         working-directory: ${{ runner.temp }}/digests
