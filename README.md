@@ -89,22 +89,19 @@ docker run -d \
   --cache-max-size 20G --torch-flat-index
 ```
 
-For a NAS or a compose file, the same setup:
+For a NAS or a compose file, see [`docker-compose.example.yml`](docker-compose.example.yml):
 
-```yaml
-services:
-  pytail:
-    image: ghcr.io/AndPuQing/pytail:latest
-    ports:
-      - "3141:3141"
-    volumes:
-      - pytail-cache:/data
-    command: ["--cache-max-size", "20G"]
-    restart: unless-stopped
-
-volumes:
-  pytail-cache:
+```sh
+cp docker-compose.example.yml docker-compose.yml
+docker compose up -d
 ```
+
+One thing to watch when editing it: `command:` **replaces** the image's default
+arguments instead of adding to them. The default is
+`--bind 0.0.0.0:3141 --cache-dir /data`, so a bare
+`command: ["--cache-max-size", "20G"]` drops the bind address and the server
+ends up listening on `127.0.0.1` inside the container, where the published port
+reaches nothing. Repeat the flags you still want.
 
 Tags published to GHCR: `1.2.3`, `1.2` and `latest` for release tags, and
 `edge` for every push to `main`. Images are multi-arch (`linux/amd64`,

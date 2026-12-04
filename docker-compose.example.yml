@@ -1,0 +1,86 @@
+# PyTail — example Docker Compose stack.
+#
+#   docker compose up -d
+#   docker compose logs -f pytail
+#
+# Then point pip/uv at it:
+#
+#   pip install --index-url http://127.0.0.1:3141/simple/ requests
+#
+# The cache lives in the `pytail-cache` volume and survives restarts and
+# upgrades. `docker compose down` keeps it; `down -v` deletes it.
+
+services:
+  pytail:
+    image: ghcr.io/andpuqing/pytail:latest
+    container_name: pytail
+    restart: unless-stopped
+
+    ports:
+      # Host-only by default. Change to "3141:3141" to expose it on the LAN,
+      # and put a TLS-terminating reverse proxy in front if you do.
+      - "127.0.0.1:3141:3141"
+
+    volumes:
+      - pytail-cache:/data
+
+    # Careful: `command:` REPLACES the image's default arguments, it does not
+    # add to them. The default is
+    #   --bind 0.0.0.0:3141 --cache-dir /data
+    # so repeat the parts you still want. Dropping `--bind 0.0.0.0:3141` makes
+    # the server listen on 127.0.0.1 inside the container, where the published
+    # port reaches nothing.
+    command:
+      - --bind
+      - 0.0.0.0:3141
+      - --cache-dir
+      - /data
+      # Unbounded by default; evict least-recently-used files above this size.
+      - --cache-max-size
+      - 20G
+      # How long a project page (the list of files) is reused before it is
+      # refreshed from upstream, in seconds.
+      - --project-cache-ttl-secs
+      - "900"
+
+    environment:
+      # `verbose: true` equivalent, or go finer-grained with pytail=trace.
+      RUST_LOG: pytail=info
+
+    healthcheck:
+      # The image ships no curl/wget, so this uses bash's built-in /dev/tcp:
+      # open a connection, ask for /simple/, and check for "200".
+      #
+      # It must be `bash -c`, not CMD-SHELL: /bin/sh is dash on Debian and dash
+      # has no /dev/tcp (it fails with "cannot create /dev/tcp/...: Directory
+      # nonexistent").
+      test:
+        - CMD
+        - bash
+        - -c
+        - >-
+          exec 3<>/dev/tcp/127.0.0.1/3141 &&
+          printf 'GET /simple/ HTTP/1.0\r\n\r\n' >&3 &&
+          head -1 <&3 | grep -q ' 200 '
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+    # The image already runs as uid/gid 10001. Uncomment to use a bind mount
+    # instead of the named volume — the host directory must be owned by 10001:
+    #
+    #   sudo mkdir -p /srv/pytail-cache && sudo chown 10001:10001 /srv/pytail-cache
+    #
+    # volumes:
+    #   - /srv/pytail-cache:/data
+
+    # Modest by default; raise the limits if you mirror huge PyTorch wheels.
+    # `mem_limit` keeps RSS drift visible in `docker stats` early.
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+
+volumes:
+  pytail-cache:
