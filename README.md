@@ -106,9 +106,9 @@ volumes:
   pytail-cache:
 ```
 
-Tags published to GHCR: `1.2.3`, `1.2` and `latest` for release tags, `edge`
-for every push to `main`, and a `sha-<short>` tag for every commit. Images are
-multi-arch (`linux/amd64`, `linux/arm64`).
+Tags published to GHCR: `1.2.3`, `1.2` and `latest` for release tags, and
+`edge` for every push to `main`. Images are multi-arch (`linux/amd64`,
+`linux/arm64`).
 
 Then use it as the package index:
 
